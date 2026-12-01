@@ -47,6 +47,7 @@ the **single place** that parses error bodies (`{detail}`) and form-encodes POST
 | `src/app/quick-start/page.tsx` | No API calls; installation and scenario guides, accessible before setup |
 | `src/app/page.tsx` (dashboard) | `GET /dashboard`, `GET /discovery`, `POST /library/import`, `POST /enrichment/spotify`, `POST /enrichment/listenbrainz`, `POST /sonic/import`, `DELETE /jobs/{job_id}` |
 | `src/app/recommend/page.tsx` | `GET /recommend/presets`, `GET /recommend/typeahead`, `POST /recommend` |
+| `src/app/artist-mix/page.tsx` | `GET /artist-mix/artists`, `POST /artist-mix`, `POST /artist-mix/create`, `GET /playlists`, `POST /playlists/{playlist_id}/populate` |
 | `src/app/playlists/page.tsx` | `GET /playlists`, `POST /recommend` (create preview), `POST /playlists/create`, background population preview jobs, `POST /playlists/{playlist_id}/populate` |
 | `src/app/playlists/populate/page.tsx` | Advanced populate for one playlist (`?id=`): strategy, weights, preview, confirm |
 

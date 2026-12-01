@@ -52,6 +52,7 @@ Imports from core are unchanged from the pre-monorepo layout (`from musicseed.co
 | `sonic-refresh` (`--days N`, confirms before triggering the Butler task) | `services.plex_analysis.refresh_sonic_analysis` |
 | `enrich` (`--source spotify|listenbrainz`) | `services.enrichment.enrich_tracks` |
 | `recommend` | `services.recommend.get_recommendations` |
+| `artist-mix` (`--artist`/`--artist-id`, `--per-artist`, optional `--name` + confirm) | `services.artist_mix.get_artist_mix` → confirm → `services.playlist_tracks.create_playlist_from_tracks` |
 | `playlist` | `get_recommendations` → confirm → `services.playlist_tracks.create_playlist_from_tracks` (approved IDs) |
 | `playlists` | `services.populate.list_plex_playlists` |
 | `populate` | `services.populate.get_populate_recommendations` → confirm → `populate_playlist(track_ids=approved_ids)` |

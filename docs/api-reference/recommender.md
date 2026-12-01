@@ -24,6 +24,10 @@ See [recommendation resolvers](../resolvers/recommendation-resolvers.md) for the
 
 ::: musicseed.recommender.populate
 
+## Artist mix
+
+::: musicseed.recommender.artist_mix
+
 ## Historical candidate pool
 
 `build_candidate_pool` is retained for offline baseline comparisons. It is not used as the

@@ -27,7 +27,7 @@ mcp==2.2.0
 mcp-types==2.2.0
 mdurl==0.1.2
 numpy==2.5.3
-opentelemetry-api==1.44.0
+opentelemetry-api==1.45.3
 paramiko==5.0.0
 pycparser==3.0 ; (implementation_name != 'PyPy' and platform_python_implementation != 'PyPy')
 pydantic==2.13.5

@@ -21,10 +21,13 @@ from musicseed_mcp import tools
 
 _WORKFLOW = (
     "Resolve seed tracks with search_tracks, preview with preview_playlist, "
-    "then call create_playlist with the approved recommendation IDs. For an "
-    "existing playlist, use preview_populate then populate_playlist. Never pass "
-    "IDs that were not shown in a preview to a write tool; writes are "
-    "idempotent and report both added_count and already_present_count. "
+    "then call create_playlist with the approved recommendation IDs. For a "
+    "multi-artist mix, resolve artists with search_artists, preview with "
+    "preview_artist_mix, then call create_playlist with seed_ids=[] and the "
+    "approved mix track_ids. For an existing playlist, use preview_populate "
+    "then populate_playlist. Never pass IDs that were not shown in a preview "
+    "to a write tool; writes are idempotent and report both added_count and "
+    "already_present_count. "
     "If a tool reports that Plex is not linked, stop and tell the user to "
     "sign in through the MusicSeed web interface or run "
     "'musicseed-cli plex-login' — this server never signs in interactively "
@@ -54,6 +57,36 @@ async def search_tracks(query: str, limit: int = 10) -> list[dict]:
     calling preview_playlist.
     """
     return await to_thread.run_sync(tools.search_tracks, query, limit)
+
+
+@mcp.tool()
+async def search_artists(query: str, limit: int = 10) -> list[dict]:
+    """Search local library artists by name (substring, min 2 chars).
+
+    Returns artist IDs, names, and track counts for use with preview_artist_mix.
+    """
+    return await to_thread.run_sync(tools.search_artists, query, limit)
+
+
+@mcp.tool()
+async def preview_artist_mix(
+    artist_ids: list[int] | None = None,
+    artist_names: list[str] | None = None,
+    tracks_per_artist: int = 25,
+) -> dict:
+    """Preview a smart multi-artist mix without writing to Plex.
+
+    Selects up to tracks_per_artist (default 25) top tracks per artist using
+    global popularity, cross-artist sonic cohesion, personal plays, interlude
+    filtering, and soft album spread. Approve the returned track IDs and pass
+    them to create_playlist (with seed_ids=[]) or populate_playlist.
+    """
+    return await to_thread.run_sync(
+        tools.preview_artist_mix,
+        artist_ids,
+        artist_names,
+        tracks_per_artist,
+    )
 
 
 @mcp.tool()
@@ -101,10 +134,11 @@ async def preview_playlist(
 async def create_playlist(name: str, seed_ids: list[int], track_ids: list[int]) -> dict:
     """Create a Plex playlist from an approved ordered selection (seeds first).
 
-    seed_ids are the resolved seed tracks (included first); track_ids are the
-    approved recommendation IDs from preview_playlist. Writes to Plex and is
-    idempotent: retrying with the same name and identical contents returns the
-    existing playlist rather than creating a duplicate.
+    seed_ids are the resolved seed tracks (included first; pass [] for an
+    artist mix); track_ids are the approved IDs from preview_playlist or
+    preview_artist_mix. Writes to Plex and is idempotent: retrying with the
+    same name and identical contents returns the existing playlist rather than
+    creating a duplicate.
     """
     return await to_thread.run_sync(tools.create_playlist, name, seed_ids, track_ids)
 

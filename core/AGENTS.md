@@ -84,6 +84,10 @@ Service entry points:
   no owner context or network. Run `scripts/evaluate_recommendations.py` from the core environment;
   see `docs/resolvers/recommendation-evaluation.md`. Safety passes are not listening-quality proof.
 - `services/recommend.py`: `get_recommendations`, `create_playlist` (generate-and-write).
+- `services/artist_mix.py`: `get_artist_mix` — smart multi-artist mix selecting up to
+  `tracks_per_artist` (default 25) top tracks per artist using popularity, cross-artist sonic
+  cohesion, personal play-count fallback/affinity, interlude filtering, and soft album spread.
+- `services/typeahead.py`: `search_tracks`, `search_artists` — autocomplete lookups.
 - `services/playlist_tracks.py`: `create_playlist_from_tracks` writes approved IDs in order
   without recommending again; validates the entire selection before any Plex write.
 - `services/populate.py`: `list_plex_playlists`, `get_populate_recommendations`,

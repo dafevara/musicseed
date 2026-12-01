@@ -5,7 +5,7 @@ import pytest
 from musicseed.config import Config, set_config
 from musicseed.db.models import Artist, Track
 from musicseed.db.session import get_session, init_db, reset_engine
-from musicseed.services.typeahead import search_tracks
+from musicseed.services.typeahead import search_artists, search_tracks
 
 
 @pytest.fixture(autouse=True)
@@ -70,3 +70,24 @@ def test_default_limit_is_ten():
 def test_explicit_limit():
     results = search_tracks("song", limit=5)
     assert len(results) == 5
+
+
+def test_search_artists_matches_and_counts_tracks():
+    with get_session() as session:
+        session.add(Artist(name="Empty Artist"))
+    assert search_artists("a") == []
+    assert search_artists("empty") == []
+
+    results = search_artists("beatles")
+    assert len(results) == 1
+    assert results[0].name == "The Beatles"
+    assert results[0].track_count == 2
+
+
+def test_search_artists_exclusions_and_limit():
+    all_matches = search_artists("ea")
+    assert any(a.name == "The Beatles" for a in all_matches)
+    excluded = [all_matches[0].id]
+    filtered = search_artists("ea", exclude_ids=excluded, limit=1)
+    assert all(a.id != excluded[0] for a in filtered)
+    assert len(filtered) <= 1

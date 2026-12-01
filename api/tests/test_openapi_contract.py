@@ -4,6 +4,9 @@ from fastapi.testclient import TestClient
 from musicseed_api.app import create_app
 
 EXPECTED_OPERATIONS = {
+    ("get", "/artist-mix/artists"),
+    ("post", "/artist-mix"),
+    ("post", "/artist-mix/create"),
     ("get", "/auth/plex/account"),
     ("post", "/auth/plex/pin"),
     ("get", "/auth/plex/pin/{pin_id}"),
