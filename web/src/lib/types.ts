@@ -249,6 +249,55 @@ export type PopulateMethod = "average" | "frequency";
 
 export type RecommendMethod = "average" | "frequency";
 
+// ── Artist Mix ─────────────────────────────
+
+export interface TypeaheadArtist {
+  id: number;
+  name: string;
+  track_count: number;
+}
+
+export interface ArtistMixScore {
+  total: number;
+  popularity: number;
+  sonic: number;
+  affinity: number;
+  play_count: number;
+  availability?: Record<
+    string,
+    "observed" | "neutral_missing" | "not_applicable" | "missing" | "mixed" | "unknown"
+  >;
+}
+
+export interface ArtistMixArtistSummary {
+  id: number;
+  name: string;
+  total_tracks: number;
+  selected_tracks: number;
+  with_popularity: number;
+  with_sonic: number;
+}
+
+export interface ArtistMixTrack {
+  track_id: number;
+  artist_id: number;
+  artist_rank: number;
+  title: string;
+  artist: string | null;
+  album?: string | null;
+  year?: number | null;
+  popularity?: number | null;
+  plex_id?: number | null;
+  score: ArtistMixScore;
+}
+
+export interface ArtistMixResponse {
+  artists: ArtistMixArtistSummary[];
+  tracks_per_artist: number;
+  sonic_coverage?: { candidates: number; with_vector: number };
+  tracks: ArtistMixTrack[];
+}
+
 export interface PopulatePreview {
   playlist_id: string;
   playlist_name: string;

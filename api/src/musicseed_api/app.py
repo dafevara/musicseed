@@ -18,6 +18,7 @@ from musicseed.exceptions import (
 )
 
 from musicseed_api.routes import (
+    artist_mix,
     dashboard,
     discovery,
     enrichment,
@@ -97,6 +98,7 @@ def create_app() -> FastAPI:
     app.include_router(dashboard.router)
     app.include_router(jobs.router)
     app.include_router(playlists.router)
+    app.include_router(artist_mix.router)
     return app
 
 

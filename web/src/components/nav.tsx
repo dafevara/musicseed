@@ -7,6 +7,7 @@ type Section = { key: string; label: string; href?: string };
 const SECTIONS: Section[] = [
   { key: "library", label: "Library", href: "/" },
   { key: "recommend", label: "Recommend", href: "/recommend" },
+  { key: "artist-mix", label: "Artist Mix", href: "/artist-mix" },
   { key: "playlists", label: "Playlists", href: "/playlists" },
   { key: "settings", label: "Settings", href: "/settings" },
   { key: "quick-start", label: "Help", href: "/quick-start" },
@@ -14,6 +15,7 @@ const SECTIONS: Section[] = [
 
 const PREFIXES: [string, string][] = [
   ["/recommend", "recommend"],
+  ["/artist-mix", "artist-mix"],
   ["/playlists", "playlists"],
   ["/settings", "settings"],
   ["/quick-start", "quick-start"],

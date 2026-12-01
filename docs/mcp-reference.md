@@ -1,6 +1,6 @@
 # MCP Tools and Transports
 
-`musicseed-mcp` exposes eight typed tools over core services. It does not depend on the FastAPI
+`musicseed-mcp` exposes ten typed tools over core services. It does not depend on the FastAPI
 app. Each async tool offloads its synchronous adapter to `anyio.to_thread.run_sync` and returns
 JSON-safe data. Core errors propagate as tool errors.
 
@@ -43,6 +43,10 @@ For an existing playlist, use `list_playlists` → `preview_populate` → approv
 integers. Previewing an existing playlist reads Plex over HTTP; previewing local seed tracks
 uses the local store.
 
+For a multi-artist mix, use `search_artists` → `preview_artist_mix` (default 25 tracks per
+artist, optional override) → approval → `create_playlist` with `seed_ids=[]` and the approved
+mix `track_ids` (or `populate_playlist` to append to an existing playlist).
+
 Both previews accept presets, `average`/`frequency`, limits, year filters, artist caps, and a
 minimum score. Tools expose named presets rather than six individual weight parameters.
 Write tools take IDs only and never rescore. Caller approval is a workflow requirement; the
@@ -64,8 +68,10 @@ The following signatures and descriptions come directly from the registered tool
         - get_status
         - list_presets
         - search_tracks
+        - search_artists
         - list_playlists
         - preview_playlist
+        - preview_artist_mix
         - create_playlist
         - preview_populate
         - populate_playlist

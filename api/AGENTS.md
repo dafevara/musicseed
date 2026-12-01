@@ -57,6 +57,7 @@ JSON. Handlers are the reusable part — routes are the HTTP-specific projection
 | `handlers/recommend.parse_seed_ids` | (pure utility — no service calls) |
 | `handlers/recommend.typeahead_search` | `db.session.get_session` → query `Track` + `Artist` |
 | `handlers/recommend.run_recommendations` | `services.recommend.get_recommendations` |
+| `handlers/artist_mix.search_mix_artists` / `run_artist_mix` / `create_playlist_from_mix` | `services.typeahead.search_artists`, `services.artist_mix.get_artist_mix`, `services.playlist_tracks.create_playlist_from_tracks` |
 | `handlers/sonic.get_sonic_coverage` | `services.plex_analysis.get_sonic_status` |
 | `handlers/sonic.trigger_sonic_refresh` | `services.plex_analysis.refresh_sonic_analysis` |
 | `handlers/sonic.run_sonic_import_job` | `services.jobs.update_progress` → `services.sonic_vectors.import_plex_sonic` |
