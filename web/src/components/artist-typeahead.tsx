@@ -17,25 +17,34 @@ export function ArtistTypeahead({
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (query.trim().length < 2) {
+    const trimmed = query.trim();
+    if (trimmed.length < 2) {
       setResults([]);
       setOpen(false);
       return;
     }
 
+    let cancelled = false;
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
       try {
         const artists = await api.get<TypeaheadArtist[]>(
-          `/artist-mix/artists?q=${encodeURIComponent(query)}&exclude=${selectedIds.join(",")}`,
+          `/artist-mix/artists?q=${encodeURIComponent(trimmed)}&exclude=${selectedIds.join(",")}`,
+          { signal: controller.signal },
         );
+        if (cancelled) return;
         setResults(artists);
         setOpen(artists.length > 0);
       } catch {
-        setOpen(false);
+        if (!cancelled) setOpen(false);
       }
     }, 200);
 
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [query, selectedIds]);
 
   useEffect(() => {

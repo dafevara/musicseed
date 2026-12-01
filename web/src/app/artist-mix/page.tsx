@@ -184,6 +184,7 @@ export default function ArtistMixPage() {
   }
 
   const targetTotal = artistIds.length * tracksPerArtist;
+  const summaryById = new Map(summaries.map((artist) => [artist.id, artist]));
 
   return (
     <>
@@ -314,9 +315,13 @@ export default function ArtistMixPage() {
                   : null,
               ].filter(Boolean);
               const avail = item.score.availability ?? {};
-              const popShare = 0.65 * item.score.popularity;
+              const artistHasPop = (summaryById.get(item.artist_id)?.with_popularity ?? 0) > 0;
+              const popShare = artistHasPop ? 0.65 * item.score.popularity : 0;
               const sonicShare = avail.sonic === "observed" ? 0.2 * item.score.sonic : 0;
-              const affShare = avail.affinity === "observed" ? 0.15 * item.score.affinity : 0;
+              const affShare =
+                avail.affinity === "observed"
+                  ? (artistHasPop ? 0.15 : 0.65) * item.score.affinity
+                  : 0;
               const shareTotal = popShare + sonicShare + affShare;
 
               return (
@@ -342,13 +347,15 @@ export default function ArtistMixPage() {
                         className="signal-track"
                         title={mixScoreTooltip(item.score, item.artist_rank)}
                       >
-                        <span
-                          className="signal-segment"
-                          style={{
-                            width: `${((popShare / shareTotal) * 100).toFixed(2)}%`,
-                            background: "#60a5fa",
-                          }}
-                        />
+                        {popShare > 0 && (
+                          <span
+                            className="signal-segment"
+                            style={{
+                              width: `${((popShare / shareTotal) * 100).toFixed(2)}%`,
+                              background: "#60a5fa",
+                            }}
+                          />
+                        )}
                         {sonicShare > 0 && (
                           <span
                             className="signal-segment"
