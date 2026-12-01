@@ -9,8 +9,10 @@ EXPECTED_TOOLS = {
     "get_status",
     "list_presets",
     "search_tracks",
+    "search_artists",
     "list_playlists",
     "preview_playlist",
+    "preview_artist_mix",
     "create_playlist",
     "preview_populate",
     "populate_playlist",
@@ -70,3 +72,82 @@ def test_transport_security_lan_enforces_allowlist():
     assert security.enable_dns_rebinding_protection is True
     assert "192.168.1.10:*" in security.allowed_hosts
     assert "http://192.168.1.10:*" in security.allowed_origins
+
+
+def test_artist_mix_tools_delegate_to_core(monkeypatch):
+    from musicseed.recommender.artist_mix import ArtistMixScore
+    from musicseed.recommender.scoring import SonicCoverage
+    from musicseed.services import artist_mix as artist_mix_service
+    from musicseed.services import typeahead as typeahead_service
+    from musicseed.services.artist_mix import (
+        ArtistMixArtistSummary,
+        ArtistMixResult,
+        ServiceArtistMixTrack,
+    )
+    from musicseed.services.schemas import ServiceTrack
+    from musicseed.services.typeahead import TypeaheadArtist
+
+    monkeypatch.setattr(
+        typeahead_service,
+        "search_artists",
+        lambda q, limit=10: [TypeaheadArtist(id=1, name="Radiohead", track_count=40)],
+    )
+    assert tools.search_artists("radio", limit=5) == [
+        {"id": 1, "name": "Radiohead", "track_count": 40}
+    ]
+
+    sample = ArtistMixResult(
+        artists=[
+            ArtistMixArtistSummary(
+                id=1,
+                name="Radiohead",
+                total_tracks=40,
+                selected_tracks=1,
+                with_popularity=40,
+                with_sonic=30,
+            )
+        ],
+        tracks=[
+            ServiceArtistMixTrack(
+                track=ServiceTrack(
+                    id=5,
+                    title="Idioteque",
+                    artist="Radiohead",
+                    album="Kid A",
+                    year=2000,
+                    popularity=85.0,
+                    plex_id=500,
+                ),
+                artist_id=1,
+                artist_rank=1,
+                score=ArtistMixScore(
+                    total=0.88,
+                    popularity=0.85,
+                    sonic=0.92,
+                    affinity=0.90,
+                    play_count=10,
+                    availability={
+                        "popularity": "observed",
+                        "sonic": "observed",
+                        "affinity": "observed",
+                    },
+                ),
+            )
+        ],
+        tracks_per_artist=25,
+        sonic_coverage=SonicCoverage(candidates=40, with_vector=30),
+    )
+    captured = {}
+
+    def fake_mix(*, artist_ids=None, artist_names=None, tracks_per_artist=25):
+        captured.update(
+            artist_ids=artist_ids,
+            artist_names=artist_names,
+            tracks_per_artist=tracks_per_artist,
+        )
+        return sample
+
+    monkeypatch.setattr(artist_mix_service, "get_artist_mix", fake_mix)
+    data = tools.preview_artist_mix(artist_ids=[1], tracks_per_artist=25)
+    assert captured == {"artist_ids": [1], "artist_names": None, "tracks_per_artist": 25}
+    assert data["tracks"][0]["track"]["title"] == "Idioteque"

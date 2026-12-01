@@ -16,6 +16,10 @@ routes always require approved `track_ids`.
 
 ::: musicseed_api.handlers.recommend
 
+## Artist mix
+
+::: musicseed_api.handlers.artist_mix
+
 ## Library
 
 ::: musicseed_api.handlers.library

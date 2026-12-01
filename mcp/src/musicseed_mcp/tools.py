@@ -16,8 +16,16 @@ validates in full before any Plex write.
 
 from __future__ import annotations
 
+from musicseed.recommender.artist_mix import DEFAULT_TRACKS_PER_ARTIST
 from musicseed.recommender.scoring import RECOMMENDATION_PRESETS, Weights
-from musicseed.services import library, playlist_tracks, populate, recommend, typeahead
+from musicseed.services import (
+    artist_mix,
+    library,
+    playlist_tracks,
+    populate,
+    recommend,
+    typeahead,
+)
 
 
 def _weights(preset: str) -> Weights:
@@ -42,6 +50,24 @@ def list_presets() -> dict[str, dict[str, float]]:
 def search_tracks(query: str, limit: int = 10) -> list[dict]:
     """Search the local library by title or artist substring."""
     return [t.model_dump(mode="json") for t in typeahead.search_tracks(query, limit=limit)]
+
+
+def search_artists(query: str, limit: int = 10) -> list[dict]:
+    """Search local library artists by name substring with track counts."""
+    return [a.model_dump(mode="json") for a in typeahead.search_artists(query, limit=limit)]
+
+
+def preview_artist_mix(
+    artist_ids: list[int] | None = None,
+    artist_names: list[str] | None = None,
+    tracks_per_artist: int = DEFAULT_TRACKS_PER_ARTIST,
+) -> dict:
+    """Preview a smart multi-artist mix without writing to Plex."""
+    return artist_mix.get_artist_mix(
+        artist_ids=artist_ids,
+        artist_names=artist_names,
+        tracks_per_artist=tracks_per_artist,
+    ).model_dump(mode="json")
 
 
 def list_playlists() -> list[dict]:
@@ -82,6 +108,7 @@ def preview_playlist(
 def create_playlist(name: str, seed_ids: list[int], track_ids: list[int]) -> dict:
     """Create a Plex playlist from an approved ordered selection (seeds first).
 
+    Pass ``seed_ids=[]`` when creating a playlist from ``preview_artist_mix``.
     Idempotent: retrying with the same name and identical contents returns the
     existing playlist instead of creating a duplicate.
     """

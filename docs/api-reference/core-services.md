@@ -19,6 +19,10 @@ write the approved IDs with `playlist_tracks.create_playlist_from_tracks` or
 
 ::: musicseed.services.recommend
 
+## Artist mix
+
+::: musicseed.services.artist_mix
+
 ## Approved playlist selections
 
 ::: musicseed.services.playlist_tracks

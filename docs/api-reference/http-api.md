@@ -52,6 +52,7 @@ from the nested service/MCP DTOs (`recommendations[].track.id`).
 | Library | `GET /library/status`, `POST /library/import` | Status or submit an incremental import job |
 | Enrichment | `POST /enrichment/listenbrainz`, `POST /enrichment/spotify` | Save supplied credentials and submit enrichment jobs |
 | Recommendations | `GET /recommend/presets`, `GET /recommend/typeahead`, `POST /recommend` | Presets, seed search, and read-only recommendations |
+| Artist Mix | `GET /artist-mix/artists`, `POST /artist-mix`, `POST /artist-mix/create` | Artist search, smart multi-artist mix preview, and approved playlist creation |
 | Playlists | `GET /playlists`, `POST /playlists/create` | List Plex audio playlists or write an approved selection |
 | Population | `GET /playlists/{playlist_id}/preview`, `POST /playlists/{playlist_id}/populate` | Preview complements or append approved IDs |
 | Background population preview | `POST /playlists/{playlist_id}/preview-jobs`, `GET /playlists/preview-jobs/{job_id}/result` | Start a calculation (202) and fetch its completed preview |

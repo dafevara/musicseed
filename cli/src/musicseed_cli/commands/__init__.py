@@ -7,6 +7,7 @@ that attaches it to the shared Typer application.
 import typer
 
 from musicseed_cli.commands import (
+    artist_mix,
     enrich,
     import_library,
     import_sonic,
@@ -33,6 +34,7 @@ _MODULES = (
     sonic_refresh,
     enrich,
     recommend,
+    artist_mix,
     playlist,
     playlists,
     populate,

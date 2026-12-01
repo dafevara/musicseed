@@ -11,7 +11,7 @@ def test_help_lists_commands():
     assert result.exit_code == 0
     for cmd in (
         "init-db", "status", "import", "import-plex-sonic",
-        "enrich", "recommend", "playlist", "populate",
+        "enrich", "recommend", "artist-mix", "playlist", "populate",
     ):
         assert cmd in result.output
 
