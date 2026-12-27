@@ -234,3 +234,78 @@ def test_failure_does_not_certify_partial_import(service_import):
     assert not library.has_succeeded_import(context)
     library.import_library(context=context)
     assert library.get_import_coverage(context).complete
+
+
+def test_bulk_plex_sqlite_import_tags_paths_history_and_idempotency(tmp_path):
+    """Real PlexImporter bulk queries preserve inherited styles, MBIDs, paths, and stats."""
+    import sqlite3
+
+    from musicseed.db.models import PlayHistory, Track, TrackStats
+
+    plex_db = tmp_path / "plex.db"
+    conn = sqlite3.connect(plex_db)
+    conn.executescript(
+        """
+        CREATE TABLE library_sections (id INTEGER PRIMARY KEY, name TEXT, section_type INTEGER);
+        CREATE TABLE metadata_items (
+            id INTEGER PRIMARY KEY, library_section_id INTEGER, metadata_type INTEGER,
+            guid TEXT, title TEXT, title_sort TEXT, parent_id INTEGER,
+            duration INTEGER, "index" INTEGER, year INTEGER, studio TEXT,
+            added_at INTEGER, updated_at INTEGER
+        );
+        CREATE TABLE tags (id INTEGER PRIMARY KEY, tag TEXT, tag_type INTEGER);
+        CREATE TABLE taggings (id INTEGER PRIMARY KEY, metadata_item_id INTEGER, tag_id INTEGER);
+        CREATE TABLE media_items (id INTEGER PRIMARY KEY, metadata_item_id INTEGER);
+        CREATE TABLE media_parts (id INTEGER PRIMARY KEY, media_item_id INTEGER, file TEXT);
+        CREATE TABLE metadata_item_views (
+            id INTEGER PRIMARY KEY, library_section_id INTEGER, metadata_type INTEGER,
+            guid TEXT, viewed_at INTEGER, device_id INTEGER
+        );
+        INSERT INTO library_sections VALUES (1, 'Music', 8);
+        INSERT INTO metadata_items VALUES
+            (1, 1, 8, 'a-1', 'The Artist', NULL, NULL, NULL, NULL, NULL, NULL, 1, 1),
+            (10, 1, 9, 'al-1', 'The Album', NULL, 1, NULL, NULL, 1999, 'Indie', 1, 1),
+            (100, 1, 10, 't-1', 'Opening Track', NULL, 10, 210000, 1, NULL, NULL, 1, 1),
+            (101, 1, 10, 't-2', 'Closing Track', NULL, 10, 195000, 2, 2000, NULL, 1, 1);
+        INSERT INTO media_items VALUES (1, 100), (2, 101);
+        INSERT INTO media_parts VALUES (1, 1, '/lib/01.flac'), (2, 2, '/lib/02.flac');
+        INSERT INTO tags VALUES
+            (1, 'Rock', 1),
+            (2, 'Melancholic', 300),
+            (3, 'Post-Rock', 301),
+            (4, 'Shoegaze', 301),
+            (5, 'mbid://11111111-1111-1111-1111-111111111111', 314);
+        INSERT INTO taggings VALUES
+            (1, 100, 1), (2, 100, 2), (3, 100, 5),
+            (4, 10, 3), (5, 1, 4), (6, 101, 1);
+        INSERT INTO metadata_item_views VALUES
+            (1, 1, 10, 't-1', 1700000001, 1),
+            (2, 1, 10, 't-1', 1700000002, 1),
+            (3, 1, 10, 't-2', 1700000003, 1);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    with get_session() as session:
+        first = import_from_plex(session, plex_db, "Music")
+    assert first == {"artists": 1, "albums": 1, "tracks": 2, "play_history": 3}
+
+    with get_session() as session:
+        t1 = session.query(Track).filter_by(plex_id=100).one()
+        t2 = session.query(Track).filter_by(plex_id=101).one()
+        assert t1.file_path == "/lib/01.flac"
+        assert t1.year == 1999  # inherited from album
+        assert t1.mbid == "11111111-1111-1111-1111-111111111111"
+        assert {g.name for g in t1.genres} == {"Rock"}
+        assert {m.name for m in t1.moods} == {"Melancholic"}
+        assert {s.name for s in t1.styles} == {"Post-Rock", "Shoegaze"}
+        assert t2.year == 2000
+        assert {s.name for s in t2.styles} == {"Post-Rock", "Shoegaze"}
+        assert session.query(TrackStats).filter_by(track_id=t1.id).one().play_count == 2
+        assert session.query(PlayHistory).count() == 3
+
+    # Re-importing the same Plex DB must be idempotent.
+    with get_session() as session:
+        second = import_from_plex(session, plex_db, "Music")
+    assert second == {"artists": 0, "albums": 0, "tracks": 0, "play_history": 0}

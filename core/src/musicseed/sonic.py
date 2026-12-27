@@ -14,8 +14,10 @@ neither blocks nor is blocked by a running Plex Media Server.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import zlib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,6 +35,20 @@ MUSIC_SECTION_TYPE = 8
 
 # Plex sonic vectors are natively 50-dimensional.
 PLEX_SONIC_DIM = 50
+_VECTOR_BLOB_BYTES = PLEX_SONIC_DIM * 4
+
+
+def encode_vector_blob(vector: np.ndarray) -> bytes:
+    """Pack a 50-dim vector as little-endian float32 bytes for SQLite BLOB storage."""
+    return np.asarray(vector, dtype="<f4").tobytes()
+
+
+def decode_vector_blob(blob: bytes | memoryview) -> np.ndarray | None:
+    """Unpack a little-endian float32 BLOB into a 1-D float32 view, or None if invalid."""
+    raw = memoryview(blob)
+    if raw.nbytes != _VECTOR_BLOB_BYTES:
+        return None
+    return np.frombuffer(raw, dtype="<f4", count=PLEX_SONIC_DIM)
 
 #: Upper bound on one decompressed Plex sonic blob. A real vector is a CSV of 50
 #: floats (~hundreds of bytes); this cap turns a malformed/adversarial gzip blob
@@ -114,6 +130,7 @@ class SonicVectors:
         self._plex_ids = np.asarray(plex_ids, dtype=np.int64)
         self._matrix = matrix
         self._prepared: dict[int, PreparedVector | None] = {}
+        self._f64_cache: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
         norms = np.linalg.norm(matrix, axis=1, keepdims=True)
         self._normalized = matrix / np.where(norms == 0, 1.0, norms)
 
@@ -144,6 +161,107 @@ class SonicVectors:
         if plex_id not in self._prepared:
             self._prepared[plex_id] = prepare_vector(self.get(plex_id))
         return self._prepared[plex_id]
+
+    def _get_f64_cache(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Lazily cache float64 vectors, norms, and usability mask for exact batch scoring."""
+        if self._f64_cache is None:
+            mat = np.asarray(self._matrix, dtype=np.float64)
+            if mat.ndim != 2:
+                mat = mat.reshape((-1, PLEX_SONIC_DIM))
+            finite = np.isfinite(mat).all(axis=1)
+            safe_mat = np.where(finite[:, None], mat, 0.0)
+            with np.errstate(over="ignore", invalid="ignore"):
+                norms = np.linalg.norm(safe_mat, axis=1)
+            valid = finite & np.isfinite(norms) & (norms > 0) & (mat.shape[1] > 0)
+            self._f64_cache = (safe_mat, norms, valid)
+        return self._f64_cache
+
+    def batch_sonic_evidence(
+        self,
+        plex_ids: list[int | None],
+        seed_vectors: list[PreparedVector | None],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute exact cosine scores and validity flags for ``(candidates, seeds)``.
+
+        Matches ``prepared_sonic_evidence`` semantics (float64 dot divided by
+        ``left.norm * right.norm``, neutral ``0.5`` when missing, non-finite,
+        zero-norm, or dimension-mismatched).
+        """
+        n_rows = len(plex_ids)
+        n_seeds = len(seed_vectors)
+        scores = np.full((n_rows, n_seeds), 0.5, dtype=np.float64)
+        observed = np.zeros((n_rows, n_seeds), dtype=bool)
+        if n_rows == 0 or n_seeds == 0 or len(self) == 0:
+            return scores, observed
+
+        index_map = self._index_by_plex_id
+        cand_pos: list[int] = []
+        mat_idx: list[int] = []
+        for pos, pid in enumerate(plex_ids):
+            if pid is not None:
+                idx = index_map.get(pid)
+                if idx is not None:
+                    cand_pos.append(pos)
+                    mat_idx.append(idx)
+        if not cand_pos:
+            return scores, observed
+
+        mat, norms, valid = self._get_f64_cache()
+        dim = mat.shape[1]
+
+        seed_pos: list[int] = []
+        seed_vecs: list[np.ndarray] = []
+        seed_norms: list[float] = []
+        for spos, sv in enumerate(seed_vectors):
+            if sv is not None and sv.values.shape == (dim,):
+                seed_pos.append(spos)
+                seed_vecs.append(sv.values)
+                seed_norms.append(sv.norm)
+        if not seed_pos:
+            return scores, observed
+
+        idx_arr = np.asarray(mat_idx, dtype=np.int64)
+        sub_valid = valid[idx_arr]
+        if not sub_valid.any():
+            return scores, observed
+
+        valid_local = np.flatnonzero(sub_valid)
+        valid_mat_idx = idx_arr[valid_local]
+        valid_cand_pos = np.asarray(cand_pos, dtype=np.int64)[valid_local]
+        valid_seed_pos = np.asarray(seed_pos, dtype=np.int64)
+
+        sub_mat = mat[valid_mat_idx]
+        sub_norms = norms[valid_mat_idx]
+        seed_mat = np.stack(seed_vecs, axis=0)
+        seed_norm_arr = np.asarray(seed_norms, dtype=np.float64)
+
+        # Divide after the matmul to match float(np.dot(a, b) / (norm_a * norm_b)).
+        dots = sub_mat @ seed_mat.T
+        denoms = sub_norms[:, None] * seed_norm_arr[None, :]
+        ok = np.isfinite(denoms) & (denoms > 0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            raw = np.where(ok, dots / denoms, 0.0)
+        normed = np.clip((raw + 1.0) / 2.0, 0.0, 1.0)
+
+        row_ix = valid_cand_pos[:, None]
+        col_ix = valid_seed_pos[None, :]
+        scores[row_ix, col_ix] = np.where(ok, normed, 0.5)
+        observed[row_ix, col_ix] = ok
+        return scores, observed
+
+    def count_usable(self, plex_ids: list[int | None]) -> int:
+        """Count how many ``plex_ids`` map to a finite, nonzero cached vector."""
+        if not plex_ids or len(self) == 0:
+            return 0
+        _, _, valid = self._get_f64_cache()
+        index_map = self._index_by_plex_id
+        total = 0
+        for pid in plex_ids:
+            if pid is not None:
+                idx = index_map.get(pid)
+                if idx is not None and valid[idx]:
+                    total += 1
+        return total
 
     def nearest(
         self, query: np.ndarray, limit: int, *, allowed: set[int] | None = None
@@ -258,6 +376,39 @@ def sonic_vectors_from_mapping(vectors: dict[int, list[float]]) -> SonicVectors:
         if plex_ids
         else np.empty((0, PLEX_SONIC_DIM), dtype=np.float32)
     )
+    return SonicVectors(plex_ids, matrix)
+
+
+def sonic_vectors_from_rows(
+    rows: Iterable[tuple[int, bytes | memoryview | None, list[float] | str | None]],
+) -> SonicVectors:
+    """Build ``SonicVectors`` from ``(plex_id, vector_blob, vector_json)`` tuples.
+
+    Prefers the packed little-endian float32 ``vector_blob`` (zero JSON
+    parsing); falls back to ``vector_json`` for rows written before BLOB
+    storage was introduced.
+    """
+    plex_ids: list[int] = []
+    chunks: list[np.ndarray] = []
+    for plex_id, blob, raw_json in rows:
+        vec: np.ndarray | None = None
+        if blob is not None:
+            vec = decode_vector_blob(blob)
+        if vec is None and raw_json is not None:
+            parsed = json.loads(raw_json) if isinstance(raw_json, (str, bytes)) else raw_json
+            vec = np.asarray(parsed, dtype=np.float32)
+        if vec is None:
+            continue
+        plex_ids.append(plex_id)
+        chunks.append(vec)
+
+    if not chunks:
+        return SonicVectors([], np.empty((0, PLEX_SONIC_DIM), dtype=np.float32))
+    first_dim = chunks[0].shape[0]
+    if all(chunk.shape == (first_dim,) for chunk in chunks):
+        matrix = np.stack(chunks, axis=0).astype(np.float32, copy=False)
+    else:
+        matrix = np.asarray([chunk.tolist() for chunk in chunks], dtype=np.float32)
     return SonicVectors(plex_ids, matrix)
 
 

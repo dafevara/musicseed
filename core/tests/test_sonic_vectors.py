@@ -50,6 +50,12 @@ def test_import_plex_sonic_persists_vectors(monkeypatch, tmp_path):
         rows = session.query(TrackVector).order_by(TrackVector.plex_id).all()
     assert [row.plex_id for row in rows] == [1, 2]
     assert all(len(row.vector) == 50 for row in rows)
+    assert all(row.vector_blob is not None and len(row.vector_blob) == 200 for row in rows)
+
+    # Context cache loads via the binary BLOB path without needing JSON parsing.
+    loaded = ctx.sonic_vectors
+    assert len(loaded) == 2
+    assert np.allclose(loaded.get(1), [0.01] * 50)
 
     # Idempotent: re-running refreshes in place instead of inserting.
     again = svc.import_plex_sonic(context=ctx)
@@ -57,3 +63,38 @@ def test_import_plex_sonic_persists_vectors(monkeypatch, tmp_path):
     assert again.updated == 2
     with ctx.session() as session:
         assert session.query(TrackVector).count() == 2
+
+
+def test_sonic_vectors_from_rows_prefers_blob_and_falls_back_to_json():
+    from musicseed.sonic import encode_vector_blob, sonic_vectors_from_rows
+
+    v1 = np.linspace(0.0, 1.0, 50, dtype=np.float32)
+    v2 = [0.25] * 50
+    vectors = sonic_vectors_from_rows([
+        (1, encode_vector_blob(v1), None),
+        (2, None, v2),
+        (3, b"bad", v2),
+    ])
+    assert len(vectors) == 3
+    assert np.allclose(vectors.get(1), v1)
+    assert np.allclose(vectors.get(2), v2)
+    assert np.allclose(vectors.get(3), v2)
+
+
+def test_batch_sonic_evidence_matches_prepared_scalar_evidence():
+    from musicseed.recommender.scoring import prepared_sonic_evidence
+    from musicseed.sonic import prepare_vector
+
+    rng = np.random.default_rng(123)
+    mat = rng.normal(0, 1, (20, 50)).astype(np.float32)
+    mat[5] = 0.0  # zero vector
+    vectors = SonicVectors(list(range(1, 21)), mat)
+    seeds = [prepare_vector(mat[0]), prepare_vector(np.zeros(50)), None]
+    query_ids: list[int | None] = [1, 6, 999, None, 15]
+    scores, observed = vectors.batch_sonic_evidence(query_ids, seeds)
+    for rpos, pid in enumerate(query_ids):
+        for spos, sv in enumerate(seeds):
+            exp_score, exp_obs = prepared_sonic_evidence(vectors.get_prepared(pid), sv)
+            assert bool(observed[rpos, spos]) is exp_obs
+            assert np.isclose(scores[rpos, spos], exp_score, rtol=0, atol=1e-14)
+    assert vectors.count_usable(query_ids) == 2

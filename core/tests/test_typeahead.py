@@ -91,3 +91,22 @@ def test_search_artists_exclusions_and_limit():
     filtered = search_artists("ea", exclude_ids=excluded, limit=1)
     assert all(a.id != excluded[0] for a in filtered)
     assert len(filtered) <= 1
+
+
+def test_fts5_trigram_substring_punctuation_and_artist_rename():
+    # Mid-word substring (>= 3 chars) matches via FTS5 trigram index.
+    assert [r.title for r in search_tracks("bby")] == []
+    assert [r.title for r in search_tracks("bbe")] == ["Abbey Road"]
+    assert [r.name for r in search_artists("dioh")] == ["Radiohead"]
+
+    # Punctuation / quotes must not break FTS5 MATCH parsing.
+    assert search_tracks('abbey"') == []
+    assert search_artists('" OR 1=1') == []
+
+    # Updating an artist name syncs tracks_fts via trigger.
+    with get_session() as session:
+        artist = session.query(Artist).filter_by(name="Radiohead").one()
+        artist.name = "On A Friday"
+    assert search_tracks("radiohead") == []
+    assert {r.title for r in search_tracks("friday")} == {"OK Computer", "Kid A"}
+    assert [a.name for a in search_artists("friday")] == ["On A Friday"]
