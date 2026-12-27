@@ -11,6 +11,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    LargeBinary,
     SmallInteger,
     String,
     Text,
@@ -358,6 +359,7 @@ class TrackVector(Base):
 
     plex_id: Mapped[int] = mapped_column(Integer, primary_key=True)
     vector: Mapped[list[float]] = mapped_column(JSON, nullable=False)
+    vector_blob: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
     )

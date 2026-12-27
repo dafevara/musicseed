@@ -91,3 +91,68 @@ def test_search_artists_exclusions_and_limit():
     filtered = search_artists("ea", exclude_ids=excluded, limit=1)
     assert all(a.id != excluded[0] for a in filtered)
     assert len(filtered) <= 1
+
+
+def test_fts5_trigram_substring_punctuation_and_artist_rename():
+    # Mid-word substring (>= 3 chars) matches via FTS5 trigram index.
+    assert [r.title for r in search_tracks("bby")] == []
+    assert [r.title for r in search_tracks("bbe")] == ["Abbey Road"]
+    assert [r.name for r in search_artists("dioh")] == ["Radiohead"]
+
+    # Punctuation / quotes must not break FTS5 MATCH parsing.
+    assert search_tracks('abbey"') == []
+    assert search_artists('" OR 1=1') == []
+
+    # Updating an artist name syncs tracks_fts via trigger.
+    with get_session() as session:
+        artist = session.query(Artist).filter_by(name="Radiohead").one()
+        artist.name = "On A Friday"
+    assert search_tracks("radiohead") == []
+    assert {r.title for r in search_tracks("friday")} == {"OK Computer", "Kid A"}
+    assert [a.name for a in search_artists("friday")] == ["On A Friday"]
+
+
+def test_typeahead_falls_back_cleanly_when_fts_tables_missing():
+    from sqlalchemy import text
+
+    with get_session() as session:
+        session.execute(text("DROP TABLE tracks_fts"))
+        session.execute(text("DROP TABLE artists_fts"))
+
+    # Both FTS queries fail with OperationalError; rollback must let ILIKE succeed.
+    assert [r.title for r in search_tracks("abbey")] == ["Abbey Road"]
+    assert [a.name for a in search_artists("beatles")] == ["The Beatles"]
+
+
+def test_ensure_schema_survives_fts_setup_failure(tmp_path):
+    from musicseed.config import Config
+    from musicseed.context import MusicSeedContext
+    from musicseed.db.models import Base
+    from musicseed.db.session import ensure_schema
+    from sqlalchemy import text
+
+    ctx = MusicSeedContext(
+        Config.model_validate({"database": {"path": str(tmp_path / "broken_fts.db")}})
+    )
+    try:
+        Base.metadata.create_all(ctx.engine)
+        with ctx.engine.connect() as conn:
+            # A view is absent from sqlite_master type='table', so _ensure_fts5
+            # attempts to backfill tracks_fts and hits OperationalError.
+            conn.execute(text("CREATE VIEW tracks_fts AS SELECT 1 AS x"))
+            conn.execute(text("ALTER TABLE track_vectors RENAME TO track_vectors_old"))
+            conn.execute(
+                text(
+                    "CREATE TABLE track_vectors ("
+                    "plex_id INTEGER PRIMARY KEY, vector TEXT NOT NULL, updated_at DATETIME)"
+                )
+            )
+            conn.execute(text("DROP TABLE track_vectors_old"))
+            conn.commit()
+        ensure_schema(ctx)
+        # Additive column migration was committed even though FTS setup rolled back.
+        with ctx.engine.connect() as conn:
+            cols = {row[1] for row in conn.execute(text("PRAGMA table_info(track_vectors)"))}
+        assert "vector_blob" in cols
+    finally:
+        ctx.engine.dispose()

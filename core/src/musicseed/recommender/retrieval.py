@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Generic, Sequence, TypeVar
 
+import numpy as np
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -22,7 +23,6 @@ from musicseed.recommender.scoring import (
     explain_score,
     popularity_value,
     prepared_sonic_evidence,
-    score_values,
     weight_sum,
 )
 from musicseed.sonic import SonicVectors, prepare_vector
@@ -116,6 +116,15 @@ class ConstrainedTopK(Generic[Record]):
             self.heap = [(r.rank, r.id) for r in self.selected.values()]
             heapq.heapify(self.heap)
 
+    def score_floor(self, min_score: float | None = None) -> float | None:
+        """Return the minimum total score that could still enter the selection."""
+        if len(self.selected) < self.limit:
+            return min_score
+        while self.heap[0][1] not in self.selected:
+            heapq.heappop(self.heap)
+        worst_total = self.selected[self.heap[0][1]].rank[0]
+        return worst_total if min_score is None else max(min_score, worst_total)
+
     def results(self) -> list[Record]:
         """Return the exact selected set in deterministic descending rank order."""
         return sorted(self.selected.values(), key=lambda r: r.rank, reverse=True)
@@ -174,6 +183,53 @@ def score_eligible_profiles(
     if not profiles:
         return [], SonicCoverage(candidates=0, with_vector=0)
     total_weight = weight_sum(weights)
+    w_sonic = weights.sonic
+    w_pop = weights.popularity
+    w_style = weights.style
+    w_genre = weights.genre
+    w_era = weights.era
+    w_novelty = weights.novelty
+    seed_vectors = [seed_vector for _, seed_vector, _ in profiles]
+    n_seeds = len(profiles)
+
+    # Pre-encode seed tag universes into compact integer bitmasks so Jaccard
+    # avoids per-(candidate, seed) Python set intersections and unions.
+    style_bits: dict[str, int] = {}
+    genre_bits: dict[str, int] = {}
+    seed_style_masks: list[int] = []
+    seed_style_lens: list[int] = []
+    seed_genre_masks: list[int] = []
+    seed_genre_lens: list[int] = []
+    seed_pops = np.full(n_seeds, np.nan, dtype=np.float64)
+    seed_years = np.full(n_seeds, np.nan, dtype=np.float64)
+    for spos, (seed, _, _) in enumerate(profiles):
+        smask = 0
+        for name in seed.styles:
+            bit = style_bits.get(name)
+            if bit is None:
+                bit = 1 << len(style_bits)
+                style_bits[name] = bit
+            smask |= bit
+        seed_style_masks.append(smask)
+        seed_style_lens.append(len(seed.styles))
+
+        gmask = 0
+        for name in seed.genres:
+            bit = genre_bits.get(name)
+            if bit is None:
+                bit = 1 << len(genre_bits)
+                genre_bits[name] = bit
+            gmask |= bit
+        seed_genre_masks.append(gmask)
+        seed_genre_lens.append(len(seed.genres))
+
+        if seed.popularity is not None:
+            seed_pops[spos] = seed.popularity
+        if seed.year is not None:
+            seed_years[spos] = float(seed.year)
+    seed_pop_present = ~np.isnan(seed_pops)
+    seed_year_present = ~np.isnan(seed_years)
+
     excluded = set(exclude_ids or set()).union(*(seed.track_ids for seed in seeds))
     query = (
         select(
@@ -209,7 +265,9 @@ def score_eligible_profiles(
             if on_progress:
                 on_progress(processed, total)
             continue
+        n_rows = len(rows)
         ids = [row.id for row in rows]
+        plex_ids = [row.plex_id for row in rows]
         # Fetch tag names for the whole batch in two joins, then map them back per track.
         styles: dict[int, set[str]] = defaultdict(set)
         genres: dict[int, set[str]] = defaultdict(set)
@@ -221,35 +279,153 @@ def score_eligible_profiles(
             select(TrackGenre.track_id, Genre.name).join(Genre).where(TrackGenre.track_id.in_(ids))
         ):
             genres[track_id].add(name)
-        for row in rows:
-            # Score from scalar facts; the top-k keeps only the best under the artist cap.
-            vector = vectors.get_prepared(row.plex_id)
-            count += 1
-            with_vector += vector is not None
-            popularity = popularity_value(row.popularity_score, row.spotify_popularity)
-            track_id, artist_id, year, play_count = (
-                row.id, row.artist_id, row.year, row.play_count,
+
+        count += n_rows
+        with_vector += vectors.count_usable(plex_ids)
+
+        # Compute exact float64 sonic cosine similarities in one BLAS matmul per batch.
+        sonic_mat, _ = vectors.batch_sonic_evidence(plex_ids, seed_vectors)
+
+        cand_pops: list[float | None] = []
+        cand_pop_arr = np.full(n_rows, np.nan, dtype=np.float64)
+        cand_year_arr = np.full(n_rows, np.nan, dtype=np.float64)
+        play_counts = np.zeros(n_rows, dtype=np.float64)
+        cand_style_masks: list[int] = []
+        cand_style_lens: list[int] = []
+        cand_genre_masks: list[int] = []
+        cand_genre_lens: list[int] = []
+        for rpos, row in enumerate(rows):
+            pop = popularity_value(row.popularity_score, row.spotify_popularity)
+            cand_pops.append(pop)
+            if pop is not None:
+                cand_pop_arr[rpos] = pop
+            if row.year is not None:
+                cand_year_arr[rpos] = float(row.year)
+            if row.play_count:
+                play_counts[rpos] = float(row.play_count)
+
+            c_styles = styles.get(row.id)
+            if c_styles:
+                smask = 0
+                for name in c_styles:
+                    bit = style_bits.get(name)
+                    if bit is not None:
+                        smask |= bit
+                cand_style_masks.append(smask)
+                cand_style_lens.append(len(c_styles))
+            else:
+                cand_style_masks.append(0)
+                cand_style_lens.append(0)
+
+            c_genres = genres.get(row.id)
+            if c_genres:
+                gmask = 0
+                for name in c_genres:
+                    bit = genre_bits.get(name)
+                    if bit is not None:
+                        gmask |= bit
+                cand_genre_masks.append(gmask)
+                cand_genre_lens.append(len(c_genres))
+            else:
+                cand_genre_masks.append(0)
+                cand_genre_lens.append(0)
+
+        novelty_arr = 1.0 / (1.0 + play_counts * 0.2)
+
+        # Vectorized popularity and era proximity across (n_rows, n_seeds).
+        cand_pop_present = ~np.isnan(cand_pop_arr)
+        pop_ok = cand_pop_present[:, None] & seed_pop_present[None, :]
+        pop_mat = np.where(
+            pop_ok,
+            np.clip(1.0 - np.abs(seed_pops[None, :] - cand_pop_arr[:, None]) / 100.0, 0.0, 1.0),
+            0.5,
+        )
+
+        cand_year_present = ~np.isnan(cand_year_arr)
+        year_ok = cand_year_present[:, None] & seed_year_present[None, :]
+        era_mat = np.where(
+            year_ok,
+            np.clip(1.0 - np.abs(seed_years[None, :] - cand_year_arr[:, None]) / 50.0, 0.0, 1.0),
+            0.5,
+        )
+
+        # Integer bitmask Jaccard across (n_rows, n_seeds); no set allocations.
+        style_mat = np.full((n_rows, n_seeds), 0.5, dtype=np.float64)
+        genre_mat = np.full((n_rows, n_seeds), 0.5, dtype=np.float64)
+        for spos in range(n_seeds):
+            s_len = seed_style_lens[spos]
+            if s_len:
+                s_mask = seed_style_masks[spos]
+                style_mat[:, spos] = [
+                    0.0
+                    if c_len == 0
+                    else (inter := (c_mask & s_mask).bit_count()) / (c_len + s_len - inter)
+                    for c_mask, c_len in zip(cand_style_masks, cand_style_lens, strict=True)
+                ]
+            g_len = seed_genre_lens[spos]
+            if g_len:
+                g_mask = seed_genre_masks[spos]
+                genre_mat[:, spos] = [
+                    0.0
+                    if c_len == 0
+                    else (inter := (c_mask & g_mask).bit_count()) / (c_len + g_len - inter)
+                    for c_mask, c_len in zip(cand_genre_masks, cand_genre_lens, strict=True)
+                ]
+
+        total_mat = (
+            sonic_mat * w_sonic
+            + pop_mat * w_pop
+            + style_mat * w_style
+            + genre_mat * w_genre
+            + era_mat * w_era
+            + novelty_arr[:, None] * w_novelty
+        ) / total_weight
+
+        # Exact threshold pruning per seed skips Python allocations for rows
+        # guaranteed to lose to the current top-k floor. A tiny ULPs margin
+        # absorbs BLAS dgemm-vs-ddot rounding; surviving hits are refined with
+        # prepared_sonic_evidence for bit-exact parity with cosine_similarity.
+        for spos, (_, seed_vector, selected) in enumerate(profiles):
+            floor = selected.score_floor(min_score)
+            totals_col = total_mat[:, spos]
+            prune_floor = None if floor is None else floor - 1e-12
+            hit_positions = (
+                range(n_rows)
+                if prune_floor is None
+                else np.flatnonzero(totals_col >= prune_floor).tolist()
             )
-            candidate_styles, candidate_genres = styles[track_id], genres[track_id]
-            facts = _CandidateFacts(candidate_styles, candidate_genres, popularity, year)
-            for seed, seed_vector, selected in profiles:
-                sonic_evidence = prepared_sonic_evidence(vector, seed_vector)
-                score = score_values(
-                    candidate_styles=candidate_styles,
-                    candidate_genres=candidate_genres,
-                    play_count=play_count,
-                    candidate_vector=None,
-                    candidate_popularity=popularity,
-                    candidate_year=year,
-                    seed=seed,
-                    weights=weights,
-                    sonic_evidence=sonic_evidence,
-                    total_weight=total_weight,
+            if not hit_positions:
+                continue
+            for rpos in hit_positions:
+                row = rows[rpos]
+                track_id = row.id
+                exact_sonic, exact_obs = prepared_sonic_evidence(
+                    vectors.get_prepared(row.plex_id), seed_vector,
                 )
-                if min_score is None or score.total >= min_score:
-                    selected.add(
-                        _ScoredCandidate(track_id, artist_id, score, facts, sonic_evidence[1]),
-                    )
+                pop_val = float(pop_mat[rpos, spos])
+                style_val = float(style_mat[rpos, spos])
+                genre_val = float(genre_mat[rpos, spos])
+                era_val = float(era_mat[rpos, spos])
+                novelty_val = float(novelty_arr[rpos])
+                exact_total = (
+                    exact_sonic * w_sonic
+                    + pop_val * w_pop
+                    + style_val * w_style
+                    + genre_val * w_genre
+                    + era_val * w_era
+                    + novelty_val * w_novelty
+                ) / total_weight
+                if min_score is not None and exact_total < min_score:
+                    continue
+                score = ScoreValues(
+                    exact_total, exact_sonic, pop_val, style_val, genre_val, era_val, novelty_val,
+                )
+                facts = _CandidateFacts(
+                    styles[track_id], genres[track_id], cand_pops[rpos], row.year,
+                )
+                selected.add(
+                    _ScoredCandidate(track_id, row.artist_id, score, facts, exact_obs),
+                )
         if on_progress:
             on_progress(processed, total)
     if should_cancel and should_cancel():
