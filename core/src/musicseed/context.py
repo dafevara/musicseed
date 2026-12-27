@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from musicseed.config import Config, get_config
 from musicseed.db.session import create_engine_for_url, create_session_factory, ensure_schema
-from musicseed.sonic import SonicVectors, sonic_vectors_from_mapping
+from musicseed.sonic import SonicVectors, sonic_vectors_from_rows
 
 
 @dataclass
@@ -98,6 +98,8 @@ class MusicSeedContext:
         return cached[1]
 
     def _load_sonic_vectors(self) -> SonicVectors:
+        from sqlalchemy import case, select
+
         from musicseed.db.models import TrackVector
 
         # Additive-create the track_vectors table if this database predates it;
@@ -105,8 +107,17 @@ class MusicSeedContext:
         # safe on a pre-MUS-83 database as well as a fresh one.
         ensure_schema(self)
         with self.session() as session:
-            rows = session.query(TrackVector).all()
-        return sonic_vectors_from_mapping({row.plex_id: row.vector for row in rows})
+            rows = session.execute(
+                select(
+                    TrackVector.plex_id,
+                    TrackVector.vector_blob,
+                    case(
+                        (TrackVector.vector_blob.is_(None), TrackVector.vector),
+                        else_=None,
+                    ),
+                )
+            ).all()
+        return sonic_vectors_from_rows(rows)
 
     def reset_sonic_vectors(self) -> None:
         """Drop this context's cached vectors so the next access reloads them."""

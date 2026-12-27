@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 from pydantic import BaseModel
-from sqlalchemy import func
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import joinedload
 
 from musicseed.context import MusicSeedContext, get_context
 from musicseed.db.models import Artist, Track
+
+
+def _fts_phrase(query: str) -> str:
+    """Quote a query as a literal FTS5 phrase so punctuation never breaks MATCH."""
+    return '"' + query.replace('"', '""') + '"'
 
 
 class TypeaheadTrack(BaseModel):
@@ -60,16 +66,35 @@ def search_tracks(
     exclude = exclude_ids or []
     ctx = context or get_context()
     with ctx.session() as session:
-        rows = (
-            session.query(Track)
-            .options(joinedload(Track.artist), joinedload(Track.album))
-            .outerjoin(Artist, Track.artist_id == Artist.id)
-            .filter(Track.title.ilike(f"%{q}%") | Artist.name.ilike(f"%{q}%"))
-            .filter(~Track.id.in_(exclude) if exclude else True)
-            .order_by(Track.title)
-            .limit(limit)
-            .all()
-        )
+        rows = None
+        if len(q) >= 3:
+            try:
+                fts_ids = select(text("rowid")).select_from(text("tracks_fts")).where(
+                    text("tracks_fts MATCH :fts_query")
+                )
+                query_obj = (
+                    session.query(Track)
+                    .options(joinedload(Track.artist), joinedload(Track.album))
+                    .filter(Track.id.in_(fts_ids))
+                    .params(fts_query=_fts_phrase(q))
+                )
+                if exclude:
+                    query_obj = query_obj.filter(~Track.id.in_(exclude))
+                rows = query_obj.order_by(Track.title).limit(limit).all()
+            except OperationalError:
+                session.rollback()
+                rows = None
+        if rows is None:
+            rows = (
+                session.query(Track)
+                .options(joinedload(Track.artist), joinedload(Track.album))
+                .outerjoin(Artist, Track.artist_id == Artist.id)
+                .filter(Track.title.ilike(f"%{q}%") | Artist.name.ilike(f"%{q}%"))
+                .filter(~Track.id.in_(exclude) if exclude else True)
+                .order_by(Track.title)
+                .limit(limit)
+                .all()
+            )
 
     return [
         TypeaheadTrack(
@@ -112,16 +137,40 @@ def search_artists(
     ctx = context or get_context()
     track_count = func.count(Track.id)
     with ctx.session() as session:
-        rows = (
-            session.query(Artist.id, Artist.name, track_count.label("track_count"))
-            .join(Track, Track.artist_id == Artist.id)
-            .filter(Artist.name.ilike(f"%{q}%"))
-            .filter(~Artist.id.in_(exclude) if exclude else True)
-            .group_by(Artist.id, Artist.name)
-            .order_by(track_count.desc(), Artist.name)
-            .limit(limit)
-            .all()
-        )
+        rows = None
+        if len(q) >= 3:
+            try:
+                fts_ids = select(text("rowid")).select_from(text("artists_fts")).where(
+                    text("artists_fts MATCH :fts_query")
+                )
+                query_obj = (
+                    session.query(Artist.id, Artist.name, track_count.label("track_count"))
+                    .join(Track, Track.artist_id == Artist.id)
+                    .filter(Artist.id.in_(fts_ids))
+                    .params(fts_query=_fts_phrase(q))
+                )
+                if exclude:
+                    query_obj = query_obj.filter(~Artist.id.in_(exclude))
+                rows = (
+                    query_obj.group_by(Artist.id, Artist.name)
+                    .order_by(track_count.desc(), Artist.name)
+                    .limit(limit)
+                    .all()
+                )
+            except OperationalError:
+                session.rollback()
+                rows = None
+        if rows is None:
+            rows = (
+                session.query(Artist.id, Artist.name, track_count.label("track_count"))
+                .join(Track, Track.artist_id == Artist.id)
+                .filter(Artist.name.ilike(f"%{q}%"))
+                .filter(~Artist.id.in_(exclude) if exclude else True)
+                .group_by(Artist.id, Artist.name)
+                .order_by(track_count.desc(), Artist.name)
+                .limit(limit)
+                .all()
+            )
 
     return [
         TypeaheadArtist(id=row.id, name=row.name, track_count=row.track_count)

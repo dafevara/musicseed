@@ -131,7 +131,103 @@ _ADDITIVE_COLUMNS = [
     ("jobs", "request_key", "VARCHAR(128)"),
     ("jobs", "pid", "INTEGER"),
     ("jobs", "progress_phases", "TEXT"),
+    ("track_vectors", "vector_blob", "BLOB"),
 ]
+
+
+_FTS5_TRIGGERS = (
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_artists_fts_ai AFTER INSERT ON artists BEGIN
+        INSERT INTO artists_fts(rowid, name) VALUES (NEW.id, NEW.name);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_artists_fts_ad AFTER DELETE ON artists BEGIN
+        DELETE FROM artists_fts WHERE rowid = OLD.id;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_artists_fts_au AFTER UPDATE OF name ON artists BEGIN
+        DELETE FROM artists_fts WHERE rowid = OLD.id;
+        INSERT INTO artists_fts(rowid, name) VALUES (NEW.id, NEW.name);
+        DELETE FROM tracks_fts WHERE rowid IN (SELECT id FROM tracks WHERE artist_id = NEW.id);
+        INSERT INTO tracks_fts(rowid, title, artist_name)
+            SELECT id, title, NEW.name FROM tracks WHERE artist_id = NEW.id;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_tracks_fts_ai AFTER INSERT ON tracks BEGIN
+        INSERT INTO tracks_fts(rowid, title, artist_name)
+        VALUES (
+            NEW.id,
+            NEW.title,
+            COALESCE((SELECT name FROM artists WHERE id = NEW.artist_id), '')
+        );
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_tracks_fts_ad AFTER DELETE ON tracks BEGIN
+        DELETE FROM tracks_fts WHERE rowid = OLD.id;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_tracks_fts_au
+    AFTER UPDATE OF title, artist_id ON tracks BEGIN
+        DELETE FROM tracks_fts WHERE rowid = OLD.id;
+        INSERT INTO tracks_fts(rowid, title, artist_name)
+        VALUES (
+            NEW.id,
+            NEW.title,
+            COALESCE((SELECT name FROM artists WHERE id = NEW.artist_id), '')
+        );
+    END
+    """,
+)
+
+
+def _ensure_fts5(conn) -> None:
+    """Create and backfill FTS5 trigram indexes for typeahead when supported."""
+    existing_tables = {
+        row[0]
+        for row in conn.execute(
+            text("SELECT name FROM sqlite_master WHERE type = 'table'")
+        )
+    }
+    if "artists" not in existing_tables or "tracks" not in existing_tables:
+        return
+    try:
+        need_artists_fill = "artists_fts" not in existing_tables
+        need_tracks_fill = "tracks_fts" not in existing_tables
+        conn.execute(
+            text(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS artists_fts "
+                "USING fts5(name, tokenize='trigram')"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts "
+                "USING fts5(title, artist_name, tokenize='trigram')"
+            )
+        )
+        for trigger_sql in _FTS5_TRIGGERS:
+            conn.execute(text(trigger_sql))
+        if need_artists_fill:
+            conn.execute(text("INSERT INTO artists_fts(rowid, name) SELECT id, name FROM artists"))
+        if need_tracks_fill:
+            conn.execute(
+                text(
+                    "INSERT INTO tracks_fts(rowid, title, artist_name) "
+                    "SELECT t.id, t.title, COALESCE(a.name, '') "
+                    "FROM tracks t LEFT JOIN artists a ON t.artist_id = a.id"
+                )
+            )
+        conn.commit()
+    except Exception:
+        # Roll back the failed FTS transaction so the connection stays clean;
+        # older SQLite builds without FTS5 trigram fall back to ILIKE in typeahead.
+        conn.rollback()
+        return
 
 
 def ensure_schema(context: MusicSeedContext | None = None) -> None:
@@ -161,6 +257,7 @@ def ensure_schema(context: MusicSeedContext | None = None) -> None:
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_request_key ON jobs(request_key)"
         ))
         conn.commit()
+        _ensure_fts5(conn)
 
 
 def create_indexes(context: MusicSeedContext | None = None) -> list[IndexResult]:

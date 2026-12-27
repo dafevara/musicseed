@@ -19,7 +19,7 @@ from musicseed.db.models import RuntimeState, TrackVector
 from musicseed.db.session import ensure_schema
 from musicseed.plex_db_source import resolve_plex_dbs
 from musicseed.services.jobs import exclusive_writer
-from musicseed.sonic import load_sonic_vectors
+from musicseed.sonic import encode_vector_blob, load_sonic_vectors
 
 
 class SonicVectorImportResult(BaseModel):
@@ -93,11 +93,20 @@ def import_plex_sonic(
                 TrackVector.plex_id.in_(ids)
             )))
             statement = insert(TrackVector).values([
-                {"plex_id": pid, "vector": vectors.get(pid).tolist()} for pid in ids
+                {
+                    "plex_id": pid,
+                    "vector": vectors.get(pid).tolist(),
+                    "vector_blob": encode_vector_blob(vectors.get(pid)),
+                }
+                for pid in ids
             ])
             session.execute(statement.on_conflict_do_update(
                 index_elements=[TrackVector.plex_id],
-                set_={"vector": statement.excluded.vector, "updated_at": func.now()},
+                set_={
+                    "vector": statement.excluded.vector,
+                    "vector_blob": statement.excluded.vector_blob,
+                    "updated_at": func.now(),
+                },
             ))
             # Bump the persisted generation so cached vectors (any process) reload.
             revision = insert(RuntimeState).values(key="sonic_generation", value=1)

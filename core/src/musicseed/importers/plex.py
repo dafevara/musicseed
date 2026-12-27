@@ -33,7 +33,7 @@ from typing import Generator
 from pydantic import BaseModel
 from rich.console import Console
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from musicseed.db.models import (
     Album,
@@ -378,6 +378,93 @@ class PlexImporter:
         row = cursor.fetchone()
         return row["file"] if row else None
 
+    def get_all_track_file_paths(self) -> dict[int, str]:
+        """Bulk-load the first file path for every track in this music library."""
+        conn = self._get_connection()
+        section_id = self._get_library_section_id()
+        paths: dict[int, str] = {}
+        cursor = conn.execute(
+            """
+            SELECT mi.metadata_item_id, mp.file
+            FROM media_items mi
+            JOIN media_parts mp ON mp.media_item_id = mi.id
+            JOIN metadata_items t ON t.id = mi.metadata_item_id
+            WHERE t.library_section_id = ? AND t.metadata_type = ?
+            ORDER BY mi.metadata_item_id, mp.id
+            """,
+            (section_id, METADATA_TYPE_TRACK),
+        )
+        for row in cursor:
+            paths.setdefault(row["metadata_item_id"], row["file"])
+        return paths
+
+    def get_all_tags_by_item(
+        self,
+    ) -> tuple[dict[int, dict[str, list[str]]], dict[int, list[str]]]:
+        """Bulk-load track tags and album/artist style tags for this library.
+
+        Returns ``(track_tags_by_plex_id, styles_by_parent_plex_id)`` so callers
+        can resolve every track's tags (including inherited album/artist styles)
+        in memory without per-track SQL queries.
+        """
+        conn = self._get_connection()
+        section_id = self._get_library_section_id()
+
+        track_tags: dict[int, dict[str, list[str]]] = {}
+        cursor = conn.execute(
+            """
+            SELECT tg.metadata_item_id, t.tag, t.tag_type
+            FROM taggings tg
+            JOIN tags t ON t.id = tg.tag_id
+            JOIN metadata_items mi ON mi.id = tg.metadata_item_id
+            WHERE mi.library_section_id = ? AND mi.metadata_type = ?
+              AND t.tag_type IN (?, ?, ?, ?)
+            """,
+            (
+                section_id,
+                METADATA_TYPE_TRACK,
+                TAG_TYPE_GENRE,
+                TAG_TYPE_MOOD,
+                TAG_TYPE_STYLE,
+                TAG_TYPE_MBID,
+            ),
+        )
+        for row in cursor:
+            item_id = row["metadata_item_id"]
+            bucket = track_tags.get(item_id)
+            if bucket is None:
+                bucket = {"genres": [], "moods": [], "styles": [], "mbid": []}
+                track_tags[item_id] = bucket
+            tag_type = row["tag_type"]
+            tag_value = row["tag"]
+            if tag_type == TAG_TYPE_GENRE:
+                bucket["genres"].append(tag_value)
+            elif tag_type == TAG_TYPE_MOOD:
+                bucket["moods"].append(tag_value)
+            elif tag_type == TAG_TYPE_STYLE:
+                bucket["styles"].append(tag_value)
+            elif tag_type == TAG_TYPE_MBID:
+                mbid = extract_mbid(tag_value)
+                if mbid:
+                    bucket["mbid"].append(mbid)
+
+        inherited_styles: dict[int, list[str]] = {}
+        style_cursor = conn.execute(
+            """
+            SELECT DISTINCT tg.metadata_item_id, t.tag
+            FROM taggings tg
+            JOIN tags t ON t.id = tg.tag_id
+            JOIN metadata_items mi ON mi.id = tg.metadata_item_id
+            WHERE mi.library_section_id = ? AND mi.metadata_type IN (?, ?)
+              AND t.tag_type = ?
+            """,
+            (section_id, METADATA_TYPE_ARTIST, METADATA_TYPE_ALBUM, TAG_TYPE_STYLE),
+        )
+        for row in style_cursor:
+            inherited_styles.setdefault(row["metadata_item_id"], []).append(row["tag"])
+
+        return track_tags, inherited_styles
+
     def get_play_history(self) -> Generator[dict, None, None]:
         """Get play history for all tracks."""
         conn = self._get_connection()
@@ -476,10 +563,18 @@ def import_from_plex(
         track_map: dict[int, int] = {}  # plex_id -> our track id
         guid_to_track: dict[str, int] = {}  # plex_guid -> our track id
 
-        # Tag caches
-        genre_cache: dict[str, Genre] = {}
-        mood_cache: dict[str, Mood] = {}
-        style_cache: dict[str, Style] = {}
+        # Tag caches (preloaded once to avoid per-tag SELECTs during track import).
+        genre_cache: dict[str, Genre] = {g.name: g for g in session.query(Genre).all()}
+        mood_cache: dict[str, Mood] = {m.name: m for m in session.query(Mood).all()}
+        style_cache: dict[str, Style] = {s.name: s for s in session.query(Style).all()}
+
+        def _flush_and_record(pending: list, target_map: dict[int, int]) -> None:
+            if not pending:
+                return
+            session.flush()
+            for obj in pending:
+                target_map[obj.plex_id] = obj.id
+            pending.clear()
 
         imported = {"artists": 0, "albums": 0, "tracks": 0, "play_history": 0}
 
@@ -497,10 +592,13 @@ def import_from_plex(
                 logger.info("Cancellation requested before artists import")
                 session.commit()
                 return imported
+            existing_artists: dict[int, Artist] = {
+                a.plex_id: a for a in session.query(Artist).filter(Artist.plex_id.isnot(None)).all()
+            }
+            pending_artists: list[Artist] = []
             artists_seen = 0
             for plex_artist in importer.iter_artists():
-                # Check if already exists
-                existing = session.query(Artist).filter_by(plex_id=plex_artist.id).first()
+                existing = existing_artists.get(plex_artist.id)
                 if existing and not full_import:
                     artist_map[plex_artist.id] = existing.id
                     progress.advance(artist_task)
@@ -514,18 +612,22 @@ def import_from_plex(
 
                 if not existing:
                     session.add(artist)
-                    session.flush()  # Get the ID
+                    pending_artists.append(artist)
+                    existing_artists[plex_artist.id] = artist
                     imported["artists"] += 1
+                else:
+                    artist_map[plex_artist.id] = artist.id
 
-                artist_map[plex_artist.id] = artist.id
                 progress.advance(artist_task)
                 artists_seen += 1
                 if progress_callback and artists_seen % 50 == 0:
+                    _flush_and_record(pending_artists, artist_map)
                     session.commit()
                     progress_callback(artists_seen, counts["artists"], "artists")
 
             # Release the write lock before reporting progress, otherwise the
             # progress write (jobs table) deadlocks against this transaction.
+            _flush_and_record(pending_artists, artist_map)
             session.commit()
 
             if progress_callback:
@@ -537,9 +639,13 @@ def import_from_plex(
                 session.commit()
                 return imported
             album_task = progress.add_task("Importing albums...", total=counts["albums"])
+            existing_albums: dict[int, Album] = {
+                a.plex_id: a for a in session.query(Album).filter(Album.plex_id.isnot(None)).all()
+            }
+            pending_albums: list[Album] = []
             albums_seen = 0
             for plex_album in importer.iter_albums():
-                existing = session.query(Album).filter_by(plex_id=plex_album.id).first()
+                existing = existing_albums.get(plex_album.id)
                 if existing and not full_import:
                     album_map[plex_album.id] = existing.id
                     progress.advance(album_task)
@@ -559,18 +665,22 @@ def import_from_plex(
 
                 if not existing:
                     session.add(album)
-                    session.flush()
+                    pending_albums.append(album)
+                    existing_albums[plex_album.id] = album
                     imported["albums"] += 1
+                else:
+                    album_map[plex_album.id] = album.id
 
-                album_map[plex_album.id] = album.id
                 progress.advance(album_task)
                 albums_seen += 1
                 if progress_callback and albums_seen % 50 == 0:
+                    _flush_and_record(pending_albums, album_map)
                     session.commit()
                     progress_callback(albums_seen, counts["albums"], "albums")
 
             # Release the write lock before reporting progress, otherwise the
             # progress write (jobs table) deadlocks against this transaction.
+            _flush_and_record(pending_albums, album_map)
             session.commit()
 
             if progress_callback:
@@ -582,15 +692,47 @@ def import_from_plex(
                 session.commit()
                 return imported
             track_task = progress.add_task("Importing tracks...", total=counts["tracks"])
+            existing_tracks: dict[int, Track] = {
+                t.plex_id: t
+                for t in session.query(Track)
+                .options(
+                    selectinload(Track.genres),
+                    selectinload(Track.moods),
+                    selectinload(Track.styles),
+                )
+                .filter(Track.plex_id.isnot(None))
+                .all()
+            }
+            use_bulk_paths = hasattr(importer, "get_all_track_file_paths")
+            track_paths = importer.get_all_track_file_paths() if use_bulk_paths else None
+            use_bulk_tags = hasattr(importer, "get_all_tags_by_item")
+            if use_bulk_tags:
+                bulk_track_tags, bulk_inherited_styles = importer.get_all_tags_by_item()
+            else:
+                bulk_track_tags, bulk_inherited_styles = None, None
+
+            pending_tracks: list[Track] = []
+
+            def _flush_pending_tracks() -> None:
+                if not pending_tracks:
+                    return
+                session.flush()
+                for obj in pending_tracks:
+                    track_map[obj.plex_id] = obj.id
+                    guid_to_track[obj.plex_guid] = obj.id
+                pending_tracks.clear()
+
             tracks_seen = 0
             for plex_track in importer.iter_tracks():
                 if imported["tracks"] > 0 and imported["tracks"] % 500 == 0:
                     if _cancelled():
                         logger.info("Cancellation requested during tracks import")
+                        _flush_pending_tracks()
                         session.commit()
                         return imported
+                    _flush_pending_tracks()
                     session.commit()  # release the write lock periodically
-                existing = session.query(Track).filter_by(plex_id=plex_track.id).first()
+                existing = existing_tracks.get(plex_track.id)
                 track = existing or Track()
                 track.title = plex_track.title
                 track.title_sort = plex_track.title_sort
@@ -609,75 +751,102 @@ def import_from_plex(
                 if plex_track.grandparent_id and plex_track.grandparent_id in artist_map:
                     track.artist_id = artist_map[plex_track.grandparent_id]
 
-                # Get file path
-                file_path = importer.get_track_file_path(plex_track.id)
+                # Get file path (bulk lookup on real PlexImporter, fallback for stubs).
+                if track_paths is not None:
+                    file_path = track_paths.get(plex_track.id)
+                else:
+                    file_path = importer.get_track_file_path(plex_track.id)
                 if file_path:
                     track.file_path = file_path
 
-                # Get tags
-                tags = importer.get_track_tags(
-                    plex_track.id,
-                    album_id=plex_track.parent_id,
-                    artist_id=plex_track.grandparent_id,
-                )
+                # Get tags (bulk lookup on real PlexImporter, fallback for stubs).
+                if bulk_track_tags is not None and bulk_inherited_styles is not None:
+                    base_tags = bulk_track_tags.get(plex_track.id)
+                    genres_list = base_tags["genres"] if base_tags else []
+                    moods_list = base_tags["moods"] if base_tags else []
+                    mbid_list = base_tags["mbid"] if base_tags else []
+                    styles_list = list(base_tags["styles"]) if base_tags else []
+                    seen_style_names = set(styles_list)
+                    for parent_id in (plex_track.parent_id, plex_track.grandparent_id):
+                        if parent_id is not None:
+                            for sname in bulk_inherited_styles.get(parent_id, ()):
+                                if sname not in seen_style_names:
+                                    seen_style_names.add(sname)
+                                    styles_list.append(sname)
+                else:
+                    tags = importer.get_track_tags(
+                        plex_track.id,
+                        album_id=plex_track.parent_id,
+                        artist_id=plex_track.grandparent_id,
+                    )
+                    genres_list = tags["genres"]
+                    moods_list = tags["moods"]
+                    styles_list = tags["styles"]
+                    mbid_list = tags["mbid"]
 
                 # Set MBID if available
-                if tags["mbid"]:
-                    track.mbid = tags["mbid"][0]
+                if mbid_list:
+                    track.mbid = mbid_list[0]
                     track.match_tier = 1  # Plex MBID = high confidence
 
                 if not existing:
                     session.add(track)
-                    session.flush()
+                    pending_tracks.append(track)
+                    existing_tracks[plex_track.id] = track
                     imported["tracks"] += 1
-
-                # Remember both keys: history joins by guid, stats by local id.
-                track_map[plex_track.id] = track.id
-                guid_to_track[plex_track.guid] = track.id
+                    existing_genres: set[str] = set()
+                    existing_moods: set[str] = set()
+                    existing_styles: set[str] = set()
+                else:
+                    # Remember both keys: history joins by guid, stats by local id.
+                    track_map[plex_track.id] = track.id
+                    guid_to_track[plex_track.guid] = track.id
+                    existing_genres = {g.name for g in track.genres}
+                    existing_moods = {m.name for m in track.moods}
+                    existing_styles = {s.name for s in track.styles}
 
                 # Add genre associations
-                for genre_name in tags["genres"]:
-                    if genre_name not in genre_cache:
-                        genre = session.query(Genre).filter_by(name=genre_name).first()
-                        if not genre:
-                            genre = Genre(name=genre_name)
-                            session.add(genre)
-                            session.flush()
+                for genre_name in genres_list:
+                    genre = genre_cache.get(genre_name)
+                    if genre is None:
+                        genre = Genre(name=genre_name)
+                        session.add(genre)
                         genre_cache[genre_name] = genre
-                    if genre_cache[genre_name] not in track.genres:
-                        track.genres.append(genre_cache[genre_name])
+                    if genre_name not in existing_genres:
+                        existing_genres.add(genre_name)
+                        track.genres.append(genre)
 
                 # Add mood associations
-                for mood_name in tags["moods"]:
-                    if mood_name not in mood_cache:
-                        mood = session.query(Mood).filter_by(name=mood_name).first()
-                        if not mood:
-                            mood = Mood(name=mood_name)
-                            session.add(mood)
-                            session.flush()
+                for mood_name in moods_list:
+                    mood = mood_cache.get(mood_name)
+                    if mood is None:
+                        mood = Mood(name=mood_name)
+                        session.add(mood)
                         mood_cache[mood_name] = mood
-                    if mood_cache[mood_name] not in track.moods:
-                        track.moods.append(mood_cache[mood_name])
+                    if mood_name not in existing_moods:
+                        existing_moods.add(mood_name)
+                        track.moods.append(mood)
 
                 # Add style associations
-                for style_name in tags["styles"]:
-                    if style_name not in style_cache:
-                        style = session.query(Style).filter_by(name=style_name).first()
-                        if not style:
-                            style = Style(name=style_name)
-                            session.add(style)
-                            session.flush()
+                for style_name in styles_list:
+                    style = style_cache.get(style_name)
+                    if style is None:
+                        style = Style(name=style_name)
+                        session.add(style)
                         style_cache[style_name] = style
-                    if style_cache[style_name] not in track.styles:
-                        track.styles.append(style_cache[style_name])
+                    if style_name not in existing_styles:
+                        existing_styles.add(style_name)
+                        track.styles.append(style)
 
                 progress.advance(track_task)
                 tracks_seen += 1
                 if progress_callback and tracks_seen % 100 == 0:
+                    _flush_pending_tracks()
                     session.commit()
                     progress_callback(tracks_seen, counts["tracks"], "tracks")
 
             # Commit tracks before play history
+            _flush_pending_tracks()
             session.commit()
 
             if progress_callback:
@@ -691,6 +860,12 @@ def import_from_plex(
             history_task = progress.add_task(
                 "Importing play history...", total=counts["play_history"]
             )
+            existing_view_ids: set[int] = {
+                view_id
+                for (view_id,) in session.query(PlayHistory.plex_view_id)
+                .filter(PlayHistory.plex_view_id.isnot(None))
+                .all()
+            }
             history_seen = 0
             play_counts: dict[int, int] = {}  # track_id -> count
             last_played: dict[int, datetime] = {}  # track_id -> last played
@@ -703,13 +878,10 @@ def import_from_plex(
                     continue
 
                 track_id = guid_to_track[plex_guid]
+                view_id = entry["plex_view_id"]
 
-                # Check if this exact entry already exists
-                existing = session.query(PlayHistory).filter_by(
-                    plex_view_id=entry["plex_view_id"]
-                ).first()
-
-                if not existing:
+                if view_id not in existing_view_ids:
+                    existing_view_ids.add(view_id)
                     played_at = (
                         datetime.fromtimestamp(entry["viewed_at"])
                         if entry["viewed_at"]
@@ -720,7 +892,7 @@ def import_from_plex(
                         track_id=track_id,
                         played_at=played_at,
                         device_id=entry["device_id"],
-                        plex_view_id=entry["plex_view_id"],
+                        plex_view_id=view_id,
                     )
                     session.add(play_entry)
                     imported["play_history"] += 1
@@ -744,8 +916,14 @@ def import_from_plex(
 
             # Update stats from only this run's new history (incremental, not a full recount).
             stats_task = progress.add_task("Updating track stats...", total=len(play_counts))
+            stats_track_ids = list(play_counts)
+            existing_stats: dict[int, TrackStats] = {}
+            for start in range(0, len(stats_track_ids), 500):
+                chunk = stats_track_ids[start : start + 500]
+                for row in session.query(TrackStats).filter(TrackStats.track_id.in_(chunk)).all():
+                    existing_stats[row.track_id] = row
             for track_id, count in play_counts.items():
-                stats = session.query(TrackStats).filter_by(track_id=track_id).first()
+                stats = existing_stats.get(track_id)
                 if not stats:
                     stats = TrackStats(track_id=track_id)
                     session.add(stats)
