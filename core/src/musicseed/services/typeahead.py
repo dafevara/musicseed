@@ -82,6 +82,7 @@ def search_tracks(
                     query_obj = query_obj.filter(~Track.id.in_(exclude))
                 rows = query_obj.order_by(Track.title).limit(limit).all()
             except OperationalError:
+                session.rollback()
                 rows = None
         if rows is None:
             rows = (
@@ -157,6 +158,7 @@ def search_artists(
                     .all()
                 )
             except OperationalError:
+                session.rollback()
                 rows = None
         if rows is None:
             rows = (

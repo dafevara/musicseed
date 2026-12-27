@@ -222,8 +222,11 @@ def _ensure_fts5(conn) -> None:
                     "FROM tracks t LEFT JOIN artists a ON t.artist_id = a.id"
                 )
             )
+        conn.commit()
     except Exception:
-        # Older SQLite builds without FTS5 trigram fall back to ILIKE in typeahead.
+        # Roll back the failed FTS transaction so the connection stays clean;
+        # older SQLite builds without FTS5 trigram fall back to ILIKE in typeahead.
+        conn.rollback()
         return
 
 
@@ -253,8 +256,8 @@ def ensure_schema(context: MusicSeedContext | None = None) -> None:
         conn.execute(text(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_request_key ON jobs(request_key)"
         ))
-        _ensure_fts5(conn)
         conn.commit()
+        _ensure_fts5(conn)
 
 
 def create_indexes(context: MusicSeedContext | None = None) -> list[IndexResult]:

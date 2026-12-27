@@ -110,3 +110,49 @@ def test_fts5_trigram_substring_punctuation_and_artist_rename():
     assert search_tracks("radiohead") == []
     assert {r.title for r in search_tracks("friday")} == {"OK Computer", "Kid A"}
     assert [a.name for a in search_artists("friday")] == ["On A Friday"]
+
+
+def test_typeahead_falls_back_cleanly_when_fts_tables_missing():
+    from sqlalchemy import text
+
+    with get_session() as session:
+        session.execute(text("DROP TABLE tracks_fts"))
+        session.execute(text("DROP TABLE artists_fts"))
+
+    # Both FTS queries fail with OperationalError; rollback must let ILIKE succeed.
+    assert [r.title for r in search_tracks("abbey")] == ["Abbey Road"]
+    assert [a.name for a in search_artists("beatles")] == ["The Beatles"]
+
+
+def test_ensure_schema_survives_fts_setup_failure(tmp_path):
+    from musicseed.config import Config
+    from musicseed.context import MusicSeedContext
+    from musicseed.db.models import Base
+    from musicseed.db.session import ensure_schema
+    from sqlalchemy import text
+
+    ctx = MusicSeedContext(
+        Config.model_validate({"database": {"path": str(tmp_path / "broken_fts.db")}})
+    )
+    try:
+        Base.metadata.create_all(ctx.engine)
+        with ctx.engine.connect() as conn:
+            # A view is absent from sqlite_master type='table', so _ensure_fts5
+            # attempts to backfill tracks_fts and hits OperationalError.
+            conn.execute(text("CREATE VIEW tracks_fts AS SELECT 1 AS x"))
+            conn.execute(text("ALTER TABLE track_vectors RENAME TO track_vectors_old"))
+            conn.execute(
+                text(
+                    "CREATE TABLE track_vectors ("
+                    "plex_id INTEGER PRIMARY KEY, vector TEXT NOT NULL, updated_at DATETIME)"
+                )
+            )
+            conn.execute(text("DROP TABLE track_vectors_old"))
+            conn.commit()
+        ensure_schema(ctx)
+        # Additive column migration was committed even though FTS setup rolled back.
+        with ctx.engine.connect() as conn:
+            cols = {row[1] for row in conn.execute(text("PRAGMA table_info(track_vectors)"))}
+        assert "vector_blob" in cols
+    finally:
+        ctx.engine.dispose()
